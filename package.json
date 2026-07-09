@@ -1,0 +1,11 @@
+{
+  "name": "sigmap-mcp-http",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Remote HTTP wrapper that exposes the stdio-only sigmap MCP server over Streamable HTTP via supergateway.",
+  "license": "MIT",
+  "dependencies": {
+    "sigmap": "8.9.1",
+    "supergateway": "3.4.3"
+  }
+}
