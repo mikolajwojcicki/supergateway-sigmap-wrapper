@@ -8,28 +8,29 @@ unified local endpoint:
 
 ## Architecture
 
-Both servers speak stdio. [`muxcp`](https://github.com/moray95/muxcp) starts
-both processes, merges their tool catalogs, and exposes one Streamable HTTP
+Both servers speak stdio. Linux Foundation-hosted
+[`agentgateway`](https://github.com/agentgateway/agentgateway) starts both
+processes, federates their tool catalogs, and exposes one Streamable HTTP
 endpoint. Tool names are prefixed to avoid collisions:
 
 ```
-                              ┌─stdio─▶ sigmap
-Cursor ─HTTP─▶ muxcp :8765 ───┤
-                              └─stdio─▶ codebase-memory-mcp
+                                     ┌─stdio─▶ sigmap
+Cursor ─HTTP─▶ agentgateway :8765 ───┤
+                                     └─stdio─▶ codebase-memory-mcp
 ```
 
 Both engines operate on the same read-write bind mount at `/workspace`.
-Cursor sees `sigmap__*` and `memory__*` tools through
+Cursor sees `sigmap_*` and `memory_*` tools through
 `http://localhost:8765/mcp`.
 
 ## Files
 
 | File             | Purpose                                                        |
 | ---------------- | -------------------------------------------------------------- |
-| `Containerfile`  | Multi-stage Alpine build with checksum-verified server binaries. |
-| `package.json`   | Pins `sigmap@8.9.1`.                                          |
-| `muxcp.yaml`     | Defines both stdio servers and the unified HTTP endpoint.       |
-| `entrypoint.sh`  | Indexes `/workspace`, then launches the multiplexer.            |
+| `Containerfile`    | Multi-stage Alpine build with checksum-verified server and gateway binaries. |
+| `package.json`     | Pins `sigmap@8.9.1`.                                          |
+| `agentgateway.yaml`| Federates both stdio servers behind the unified HTTP endpoint. |
+| `entrypoint.sh`    | Indexes `/workspace`, renders the selected port, then launches the gateway. |
 
 ## Build
 
@@ -119,15 +120,11 @@ curl -sS --noproxy '*' http://127.0.0.1:8765/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 ```
 
-Expected response identifies the multiplexer and its capabilities:
-
-```
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"muxcp","version":"1.0.0"},"capabilities":{"tools":{}}}}
-```
+The response identifies `agentgateway` and advertises its MCP capabilities.
 
 The response also carries an `mcp-session-id` header; reuse it (plus a
 `notifications/initialized` POST) to call `tools/list`, which returns 33
-namespaced tools: 19 from sigmap and 14 from codebase-memory.
+prefixed tools from both sigmap and codebase-memory.
 
 ## Use from Cursor
 
@@ -145,7 +142,16 @@ Add the unified URL to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json`
 ```
 
 Verify from the CLI with `cursor-agent mcp list` (expect `sigmap: ready`). Its
-tools are namespaced as `sigmap__<tool>` and `memory__<tool>`.
+tools are namespaced as `sigmap_<tool>` and `memory_<tool>`.
+
+## Gateway dependency
+
+The image pins `agentgateway` to a specific release and verifies the official
+Linux binary with SHA-256 during the build. Agentgateway is an Apache-2.0 Rust
+project hosted by the Linux Foundation. Its release images are signed with
+Cosign, and the standalone binary is built for musl so it runs directly in the
+Alpine image. Optional admin, metrics, and readiness listeners are disabled;
+the configured MCP port is the image's only network listener.
 
 ## How indexing works
 

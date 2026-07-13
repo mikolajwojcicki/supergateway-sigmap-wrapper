@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+config:
+  # Host networking is required on systems without a rootless networking
+  # helper. Keep agentgateway's optional management listeners disabled so the
+  # MCP endpoint is the container's only network listener.
+  adminAddr: "off"
+  statsAddr: "off"
+  readinessAddr: "off"
+
+mcp:
+  port: __PORT__
+  statefulMode: stateful
+  prefixMode: always
+  failureMode: failOpen
+  policies:
+    cors:
+      allowOrigins: ["*"]
+      allowHeaders:
+        - mcp-protocol-version
+        - mcp-session-id
+        - content-type
+        - cache-control
+      exposeHeaders:
+        - mcp-session-id
+  targets:
+    - name: sigmap
+      stdio:
+        cmd: sigmap
+        args: ["--mcp"]
+
+    - name: memory
+      stdio:
+        cmd: codebase-memory-mcp

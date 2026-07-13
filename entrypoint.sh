@@ -1,10 +1,22 @@
 #!/bin/sh
 # Pre-index a shared workspace, then expose both stdio MCP servers through one
-# muxcp Streamable HTTP endpoint.
+# agentgateway Streamable HTTP endpoint.
 set -eu
 
 WORKSPACE="${WORKSPACE:-/workspace}"
 AUTO_INDEX="${AUTO_INDEX:-true}"
+PORT="${PORT:-8765}"
+
+case "${PORT}" in
+  ''|*[!0-9]*)
+    echo "[entrypoint] ERROR: PORT must be an integer from 1 to 65535." >&2
+    exit 1
+    ;;
+esac
+if [ "${PORT}" -lt 1 ] || [ "${PORT}" -gt 65535 ]; then
+  echo "[entrypoint] ERROR: PORT must be an integer from 1 to 65535." >&2
+  exit 1
+fi
 
 if ! cd "${WORKSPACE}" 2>/dev/null; then
   echo "[entrypoint] ERROR: workspace '${WORKSPACE}' is not accessible." >&2
@@ -42,7 +54,11 @@ if [ "${AUTO_INDEX}" = "true" ] && [ -n "$(ls -A "${WORKSPACE}" 2>/dev/null || t
   fi
 fi
 
-echo "[entrypoint] unified MCP endpoint: http://localhost:8765/mcp" >&2
-echo "[entrypoint] tool namespaces: sigmap__*, memory__*" >&2
+AGENTGATEWAY_CONFIG=/tmp/agentgateway.yaml
+sed "s/__PORT__/${PORT}/g" \
+  /etc/agentgateway/config.yaml >"${AGENTGATEWAY_CONFIG}"
 
-exec muxcp -config /etc/muxcp/config.yaml
+echo "[entrypoint] unified MCP endpoint: http://localhost:${PORT}/mcp" >&2
+echo "[entrypoint] tool namespaces: sigmap_*, memory_*" >&2
+
+exec agentgateway -f "${AGENTGATEWAY_CONFIG}"

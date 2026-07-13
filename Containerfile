@@ -34,29 +34,30 @@ RUN apk add --no-cache ca-certificates curl \
     && chmod 0755 codebase-memory-mcp
 
 ##############################################
-# Stage 3 - fetch verified MCP multiplexer
+# Stage 3 - fetch verified MCP gateway
 ##############################################
-FROM alpine:3.22 AS multiplexer
+FROM alpine:3.22 AS gateway
 
-ARG MUXCP_VERSION=0.0.5
-ARG MUXCP_SHA256=a0a2d6ac04faf1a02f8ad62376d540d9664e3043073786b3ecae8a181687ca90
+ARG AGENTGATEWAY_VERSION=1.3.1
+ARG AGENTGATEWAY_SHA256=71531a8ccda1f09d258b46e92643a730a01366fb436e15062e99672e84cd907f
 
-WORKDIR /tmp/muxcp
+WORKDIR /tmp/agentgateway
 
+# Official Linux release binaries are statically linked against musl, so they
+# run in the Alpine runtime without additional compatibility libraries.
 RUN apk add --no-cache ca-certificates curl \
     && curl -fsSL \
-      "https://github.com/moray95/muxcp/releases/download/v${MUXCP_VERSION}/muxcp_${MUXCP_VERSION}_linux_amd64.tar.gz" \
-      -o muxcp.tar.gz \
-    && echo "${MUXCP_SHA256}  muxcp.tar.gz" | sha256sum -c - \
-    && tar -xzf muxcp.tar.gz \
-    && chmod 0755 muxcp
+      "https://github.com/agentgateway/agentgateway/releases/download/v${AGENTGATEWAY_VERSION}/agentgateway-linux-amd64" \
+      -o agentgateway \
+    && echo "${AGENTGATEWAY_SHA256}  agentgateway" | sha256sum -c - \
+    && chmod 0755 agentgateway
 
 ##############################################
 # Stage 4 - minimal runtime image
 ##############################################
 FROM node:22-alpine AS runtime
 
-# muxcp spawns both stdio servers. tini reaps children and forwards signals.
+# agentgateway spawns both stdio servers. tini reaps children and forwards signals.
 RUN apk add --no-cache git tini
 
 ENV NODE_ENV=production \
@@ -72,10 +73,10 @@ WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=codebase-memory /tmp/codebase-memory/codebase-memory-mcp /usr/local/bin/codebase-memory-mcp
-COPY --from=multiplexer /tmp/muxcp/muxcp /usr/local/bin/muxcp
+COPY --from=gateway /tmp/agentgateway/agentgateway /usr/local/bin/agentgateway
 COPY package.json ./
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY muxcp.yaml /etc/muxcp/config.yaml
+COPY agentgateway.yaml /etc/agentgateway/config.yaml
 RUN chmod +x /usr/local/bin/entrypoint.sh \
     && mkdir -p /workspace \
     && chown node:node /workspace
