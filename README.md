@@ -1,30 +1,35 @@
-# sigmap MCP over HTTP (Podman)
+# Code intelligence MCP proxy (Podman)
 
-An **extremely lightweight** Podman/OCI image that hosts the
-[`sigmap`](https://github.com/manojmallick/sigmap) MCP server as a **remote
-Streamable HTTP** endpoint.
+One Podman/OCI image hosting two code-intelligence MCP servers behind one
+unified local endpoint:
 
-## Why a bridge is needed
+- [`sigmap`](https://github.com/manojmallick/sigmap)
+- [`codebase-memory-mcp`](https://github.com/DeusData/codebase-memory-mcp)
 
-`sigmap`'s MCP server speaks **stdio only** (`sigmap --mcp`) — its own docs note
-"the MCP server uses stdio, not a network port." To make it reachable over the
-network we wrap it with [`supergateway`](https://github.com/supercorp-ai/supergateway),
-which spawns the stdio server and re-exposes it over MCP **Streamable HTTP**:
+## Architecture
+
+Both servers speak stdio. [`muxcp`](https://github.com/moray95/muxcp) starts
+both processes, merges their tool catalogs, and exposes one Streamable HTTP
+endpoint. Tool names are prefixed to avoid collisions:
 
 ```
-MCP client ──HTTP──▶ supergateway ──stdio──▶ sigmap --mcp
+                              ┌─stdio─▶ sigmap
+Cursor ─HTTP─▶ muxcp :8765 ───┤
+                              └─stdio─▶ codebase-memory-mcp
 ```
 
-Everything runs on a single Node.js runtime (Alpine base), so the image stays
-small and dependency-free beyond these two npm packages.
+Both engines operate on the same read-write bind mount at `/workspace`.
+Cursor sees `sigmap__*` and `memory__*` tools through
+`http://localhost:8765/mcp`.
 
 ## Files
 
 | File             | Purpose                                                        |
 | ---------------- | -------------------------------------------------------------- |
-| `Containerfile`  | Multi-stage Alpine build; installs `sigmap` + `supergateway`.  |
-| `package.json`   | Pins `sigmap@8.9.1` and `supergateway@3.4.3`.                  |
-| `entrypoint.sh`  | Runs in `/workspace`, builds the initial index, launches supergateway. |
+| `Containerfile`  | Multi-stage Alpine build with checksum-verified server binaries. |
+| `package.json`   | Pins `sigmap@8.9.1`.                                          |
+| `muxcp.yaml`     | Defines both stdio servers and the unified HTTP endpoint.       |
+| `entrypoint.sh`  | Indexes `/workspace`, then launches the multiplexer.            |
 
 ## Build
 
@@ -49,10 +54,11 @@ podman run -d --name sigmap-mcp \
   sigmap-mcp:latest
 ```
 
-The MCP endpoint is then at `http://localhost:8765/mcp`, with a liveness probe at
-`http://localhost:8765/healthz` (returns `ok`). On startup the container builds an
-initial index of the mounted repo so tools return real data immediately (disable
-with `-e AUTO_INDEX=false`).
+The unified endpoint is `http://localhost:8765/mcp`.
+
+On startup, the container builds both the sigmap index and codebase-memory graph
+so tools return real data immediately. Disable both startup indexes with
+`-e AUTO_INDEX=false`.
 
 It also starts without a mount — tools just report "no context":
 
@@ -90,18 +96,15 @@ you. If your host uid isn't `1000`, force the mapping onto the `node` user with
 | Variable          | Default        | Description                                   |
 | ----------------- | -------------- | --------------------------------------------- |
 | `PORT`            | `8765`         | HTTP listen port.                             |
-| `MCP_PATH`        | `/mcp`         | Streamable HTTP endpoint path.                |
-| `LOG_LEVEL`       | `info`         | `debug` \| `info` \| `none`.                  |
-| `STATEFUL`        | `false`        | Stateless HTTP (recommended — sigmap holds no state). `true` uses per-session child processes + session IDs. |
-| `SESSION_TIMEOUT` | `60000`        | Stateful session idle timeout (ms); only used when `STATEFUL=true`. |
 | `WORKSPACE`       | `/workspace`   | Directory sigmap runs in (mount your repo here). |
-| `AUTO_INDEX`      | `true`         | Build a sigmap index on startup if the mount is non-empty. |
-| `STDIO_CMD`       | `sigmap --mcp` | The stdio command supergateway wraps.         |
+| `AUTO_INDEX`      | `true`         | Build both indexes on startup when the mount is non-empty. |
+| `CBM_CACHE_DIR`   | `/workspace/.codebase-memory-cache` | Persistent graph database location. |
+| `CBM_ALLOWED_ROOT`| `/workspace`   | Prevent codebase-memory from indexing outside the mount. |
 
 Example:
 
 ```bash
-podman run -d --network=host -e LOG_LEVEL=debug -e AUTO_INDEX=false \
+podman run -d --network=host -e AUTO_INDEX=false \
   -v "$PWD":/workspace --userns=keep-id --name sigmap-mcp sigmap-mcp:latest
 ```
 
@@ -116,21 +119,20 @@ curl -sS --noproxy '*' http://127.0.0.1:8765/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 ```
 
-Expected response (SSE frame) identifies the server and its capabilities:
+Expected response identifies the multiplexer and its capabilities:
 
 ```
-event: message
-data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"sigmap","version":"8.9.1",...},"capabilities":{"tools":{}}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"muxcp","version":"1.0.0"},"capabilities":{"tools":{}}}}
 ```
 
 The response also carries an `mcp-session-id` header; reuse it (plus a
-`notifications/initialized` POST) to call `tools/list`, which returns all 19
-sigmap tools (`read_context`, `search_signatures`, `get_lines`, …).
+`notifications/initialized` POST) to call `tools/list`, which returns 33
+namespaced tools: 19 from sigmap and 14 from codebase-memory.
 
 ## Use from Cursor
 
-Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project), then enable
-it under Settings → Tools & MCP:
+Add the unified URL to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json`
+(project), then enable it under Settings → Tools & MCP:
 
 ```json
 {
@@ -142,19 +144,20 @@ it under Settings → Tools & MCP:
 }
 ```
 
-Verify from the CLI with `cursor-agent mcp list` (expect `sigmap: ready`).
+Verify from the CLI with `cursor-agent mcp list` (expect `sigmap: ready`). Its
+tools are namespaced as `sigmap__<tool>` and `memory__<tool>`.
 
 ## How indexing works
 
-sigmap runs inside the mounted `/workspace` and reads its generated context files
-from disk on every MCP call. The container builds an initial index on startup; to
-refresh it after changing files, either restart the container or re-run generation
-inside it:
+Both servers run inside the mounted `/workspace`. The container builds their
+indexes on startup. To refresh manually:
 
 ```bash
 podman exec -w /workspace sigmap-mcp sigmap
+podman exec -w /workspace sigmap-mcp \
+  codebase-memory-mcp cli index_repository '{"repo_path":"/workspace"}'
 ```
 
 Generated artifacts (`.github/copilot-instructions.md`, `.context/`, `PROJECT_MAP.md`)
-are written into your mounted repo and, thanks to `--userns=keep-id`, are owned by
-your host user.
+and the codebase-memory cache are written into your mounted repo and, thanks to
+`--userns=keep-id`, are owned by your host user.

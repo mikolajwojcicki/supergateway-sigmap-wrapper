@@ -1,0 +1,12 @@
+transport: streamable-http
+listen: ":8765"
+
+servers:
+  - name: sigmap
+    transport: stdio
+    command: sigmap
+    args: ["--mcp"]
+
+  - name: memory
+    transport: stdio
+    command: codebase-memory-mcp

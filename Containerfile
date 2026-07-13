@@ -11,38 +11,74 @@ WORKDIR /app
 # of any later file changes.
 COPY package.json ./
 
-# sigmap + supergateway are both small, zero/low-dependency packages.
-# Install production deps only and drop the npm cache to keep the layer lean.
+# Install sigmap and drop the npm cache to keep the layer lean.
 RUN npm install --omit=dev --no-audit --no-fund \
     && npm cache clean --force
 
 ##############################################
-# Stage 2 - minimal runtime image
+# Stage 2 - fetch verified codebase-memory MCP
+##############################################
+FROM alpine:3.22 AS codebase-memory
+
+ARG CODEBASE_MEMORY_VERSION=0.9.0
+ARG CODEBASE_MEMORY_SHA256=8459d5c9d1457f2c82de3de307ffc7641ecbba2dde893427be1e62eca8ef9b25
+
+WORKDIR /tmp/codebase-memory
+
+RUN apk add --no-cache ca-certificates curl \
+    && curl -fsSL \
+      "https://github.com/DeusData/codebase-memory-mcp/releases/download/v${CODEBASE_MEMORY_VERSION}/codebase-memory-mcp-linux-amd64-portable.tar.gz" \
+      -o codebase-memory-mcp.tar.gz \
+    && echo "${CODEBASE_MEMORY_SHA256}  codebase-memory-mcp.tar.gz" | sha256sum -c - \
+    && tar -xzf codebase-memory-mcp.tar.gz \
+    && chmod 0755 codebase-memory-mcp
+
+##############################################
+# Stage 3 - fetch verified MCP multiplexer
+##############################################
+FROM alpine:3.22 AS multiplexer
+
+ARG MUXCP_VERSION=0.0.5
+ARG MUXCP_SHA256=a0a2d6ac04faf1a02f8ad62376d540d9664e3043073786b3ecae8a181687ca90
+
+WORKDIR /tmp/muxcp
+
+RUN apk add --no-cache ca-certificates curl \
+    && curl -fsSL \
+      "https://github.com/moray95/muxcp/releases/download/v${MUXCP_VERSION}/muxcp_${MUXCP_VERSION}_linux_amd64.tar.gz" \
+      -o muxcp.tar.gz \
+    && echo "${MUXCP_SHA256}  muxcp.tar.gz" | sha256sum -c - \
+    && tar -xzf muxcp.tar.gz \
+    && chmod 0755 muxcp
+
+##############################################
+# Stage 4 - minimal runtime image
 ##############################################
 FROM node:22-alpine AS runtime
 
-# tini gives us a proper init as PID 1 so child MCP processes spawned per
-# session by supergateway are reaped and signals propagate cleanly.
-RUN apk add --no-cache tini
+# muxcp spawns both stdio servers. tini reaps children and forwards signals.
+RUN apk add --no-cache git tini
 
 ENV NODE_ENV=production \
     PATH="/app/node_modules/.bin:${PATH}" \
     PORT=8765 \
-    MCP_PATH=/mcp \
-    LOG_LEVEL=info \
-    STATEFUL=false \
-    SESSION_TIMEOUT=60000 \
     WORKSPACE=/workspace \
-    AUTO_INDEX=true
+    AUTO_INDEX=true \
+    CBM_ALLOWED_ROOT=/workspace \
+    CBM_CACHE_DIR=/workspace/.codebase-memory-cache
 
 # Install app under /app, but sigmap operates on the mounted /workspace.
 WORKDIR /app
 
 COPY --from=deps /app/node_modules ./node_modules
+COPY --from=codebase-memory /tmp/codebase-memory/codebase-memory-mcp /usr/local/bin/codebase-memory-mcp
+COPY --from=multiplexer /tmp/muxcp/muxcp /usr/local/bin/muxcp
 COPY package.json ./
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY muxcp.yaml /etc/muxcp/config.yaml
 RUN chmod +x /usr/local/bin/entrypoint.sh \
-    && mkdir -p /workspace && chown node:node /workspace
+    && mkdir -p /workspace \
+    && chown node:node /workspace
 
 # node:alpine ships an unprivileged `node` user (uid 1000); run as it.
 # Bind-mount your repo at /workspace; sigmap reads/writes its index there.
@@ -51,9 +87,9 @@ WORKDIR /workspace
 
 EXPOSE 8765
 
-# Node-based probe: http.get ignores proxy env vars, so it works even when the
-# host injects http_proxy/https_proxy into the container.
+# TCP probe avoids proxy environment variables and verifies the unified MCP
+# listener is accepting connections.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "require('http').get('http://127.0.0.1:'+(process.env.PORT||8765)+'/healthz',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
+  CMD node -e "const s=require('net').connect(process.env.PORT||8765,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1))"
 
-ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/sbin/tini", "-g", "--", "/usr/local/bin/entrypoint.sh"]
